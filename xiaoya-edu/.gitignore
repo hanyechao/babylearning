@@ -1,0 +1,33 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build
+dist/
+.next/
+*.tsbuildinfo
+
+# env
+.env
+.env.*
+!.env.example
+secrets/
+
+# prisma
+apps/api/prisma/migrations/dev.db*
+
+# logs
+*.log
+logs/
+
+# editor
+.vscode/
+.idea/
+.DS_Store
+
+# coverage
+coverage/
+
+# tmp
+tmp/
+*.tmp

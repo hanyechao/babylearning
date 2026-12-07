@@ -1,0 +1,538 @@
+// 小芽启蒙 Prisma Schema
+// 对应 PRD 第 4 章 DDL。枚举统一用 String（migration 加 CHECK 约束，不用 PG 原生 enum，便于回滚）。
+// 高频表 answer_records / point_ledgers / audit_logs 主键用 BigInt 自增（bigserial）。
+// answer_records 的分区由手写迁移 SQL 建立（Prisma 不支持声明式分区，见 PRD 12.2）。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==================== 账号域 ====================
+
+model ParentAccount {
+  id           String    @id @default(uuid()) @db.Uuid
+  phone        String?   @unique @db.VarChar(20)
+  phoneEnc     String?   @map("phone_enc") @db.VarChar(256)
+  phoneHash    String?   @unique @map("phone_hash") @db.VarChar(128)
+  wechatOpenid String?   @unique @map("wechat_openid") @db.VarChar(64)
+  nickname     String?   @db.VarChar(40)
+  role         String    @default("parent") @db.VarChar(20) // parent|content_admin|ops_admin|super_admin
+  status       String    @default("active") @db.VarChar(20) // active|locked|deleted
+  memberTier   String    @default("free") @map("member_tier") @db.VarChar(20)
+  agreementVersion String? @map("agreement_version") @db.VarChar(20)
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  children      ChildProfile[]
+  refreshTokens RefreshToken[]
+
+  @@map("parent_accounts")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash")
+  deviceInfo String?   @map("device_info") @db.VarChar(120)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user ParentAccount @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model OtpCode {
+  id         String   @id @default(uuid()) @db.Uuid
+  phone      String   @db.VarChar(20)
+  codeHash   String   @map("code_hash")
+  scene      String   @db.VarChar(20) // login|delete_account|export_data
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz
+  attempts   Int      @default(0) @db.SmallInt
+  usedAt     DateTime? @map("used_at") @db.Timestamptz
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([phone, scene])
+  @@map("otp_codes")
+}
+
+// ==================== 儿童域 ====================
+
+model ChildProfile {
+  id         String    @id @default(uuid()) @db.Uuid
+  parentId   String    @map("parent_id") @db.Uuid
+  nickname   String    @db.VarChar(20)
+  birthMonth String    @map("birth_month") @db.VarChar(7)
+  gender     String    @default("unknown") @db.VarChar(10)
+  avatarCode String    @default("default_01") @map("avatar_code") @db.VarChar(30)
+  ageBand    String    @map("age_band") @db.VarChar(5) // l1|l2|l3
+  isCurrent  Boolean   @default(false) @map("is_current")
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt  DateTime? @map("deleted_at") @db.Timestamptz
+
+  parent ParentAccount @relation(fields: [parentId], references: [id], onDelete: Cascade)
+  settings ParentSettings?
+  dailyTasks DailyTask[]
+  answers AnswerRecord[]
+  knowledgeStates ChildKnowledgeState[]
+  wrongQuestions WrongQuestion[]
+  gameSessions GameSession[]
+  pointLedgers PointLedger[]
+  pointRules PointRule[]
+  exchangeOrders ExchangeOrder[]
+  rewardRecords RewardRecord[]
+  weeklyReports WeeklyReport[]
+
+  @@index([parentId])
+  @@unique([parentId, nickname, birthMonth])
+  @@map("child_profiles")
+}
+
+model ParentSettings {
+  id                  String   @id @default(uuid()) @db.Uuid
+  childId             String   @unique @map("child_id") @db.Uuid
+  dailyMinutesLimit   Int      @default(15) @map("daily_minutes_limit") @db.SmallInt
+  enabledSubjects     String[] @default(["literacy", "numeracy", "english", "general"]) @map("enabled_subjects") @db.Text
+  preset              String   @default("std") @db.VarChar(10) // easy|std|strict
+  firstLearnThenPlay  Boolean  @default(true) @map("first_learn_then_play")
+  needParentApprove   Boolean  @default(true) @map("need_parent_approve")
+  remindTime          String   @default("19:00") @map("remind_time") @db.VarChar(5)
+  eyeCareEnabled      Boolean  @default(true) @map("eye_care_enabled")
+  unlockMode          String   @default("sequential") @map("unlock_mode") @db.VarChar(15) // sequential|free
+  weeklyCoinBudget    Int?     @map("weekly_coin_budget")
+  exchangeWeekLimit   Int      @default(1) @map("exchange_week_limit") @db.SmallInt
+  exchangeSingleLimit Int      @default(300) @map("exchange_single_limit")
+  version             Int      @default(0)
+  updatedAt           DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@map("parent_settings")
+}
+
+// ==================== 内容域 ====================
+
+model Subject {
+  id        String   @id @default(uuid()) @db.Uuid
+  code      String   @unique @db.VarChar(20)
+  name      String   @db.VarChar(20)
+  iconCode  String   @map("icon_code") @db.VarChar(30)
+  color     String   @db.VarChar(9)
+  layout    String   @default("path") @db.VarChar(15) // path|theme_grid
+  sort      Int      @default(0) @db.SmallInt
+  ageBands  String[] @default(["l1", "l2", "l3"]) @map("age_bands") @db.Text
+  status    String   @default("published") @db.VarChar(15)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  stages Stage[]
+  knowledgePoints KnowledgePoint[]
+
+  @@map("subjects")
+}
+
+model Stage {
+  id         String   @id @default(uuid()) @db.Uuid
+  subjectId  String   @map("subject_id") @db.Uuid
+  name       String   @db.VarChar(30)
+  ageBand    String   @map("age_band") @db.VarChar(5)
+  seq        Int      @db.SmallInt
+  unlockRule Json     @default("{}") @map("unlock_rule")
+  estWeeks   Int      @default(2) @map("est_weeks") @db.SmallInt
+  status     String   @default("published") @db.VarChar(15)
+
+  subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  units   Unit[]
+
+  @@unique([subjectId, ageBand, seq])
+  @@map("stages")
+}
+
+model KnowledgePoint {
+  id        String   @id @default(uuid()) @db.Uuid
+  subjectId String   @map("subject_id") @db.Uuid
+  code      String   @db.VarChar(40)
+  label     String   @db.VarChar(40)
+  parentId  String?  @map("parent_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  parent  KnowledgePoint? @relation("KpTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children KnowledgePoint[] @relation("KpTree")
+  contentUnits ContentUnit[]
+  knowledgeStates ChildKnowledgeState[]
+
+  @@unique([subjectId, code])
+  @@map("knowledge_points")
+}
+
+model Unit {
+  id           String   @id @default(uuid()) @db.Uuid
+  stageId      String   @map("stage_id") @db.Uuid
+  name         String   @db.VarChar(30)
+  seq          Int      @db.SmallInt
+  kpIds        String[] @map("kp_ids") @db.Uuid
+  estMinutes   Int      @map("est_minutes") @db.SmallInt
+  difficulty   Int      @default(1) @db.SmallInt
+  layout       String   @default("path") @db.VarChar(15)
+  themeGroup   String?  @map("theme_group") @db.VarChar(30)
+  gameLevelId  String?  @map("game_level_id") @db.Uuid
+  status       String   @default("published") @db.VarChar(15)
+  version      Int      @default(0)
+
+  stage Stage @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  contentUnits ContentUnit[]
+  dailyTaskItems DailyTaskItem[]
+
+  @@unique([stageId, seq])
+  @@map("units")
+}
+
+model ContentUnit {
+  id           String   @id @default(uuid()) @db.Uuid
+  unitId       String   @map("unit_id") @db.Uuid
+  kpId         String   @map("kp_id") @db.Uuid
+  subjectCode  String   @map("subject_code") @db.VarChar(20)
+  ageBand      String   @map("age_band") @db.VarChar(5)
+  type         String   @db.VarChar(15) // pick_one|match|drag|read_along|listen|story|sort
+  stem         Json
+  options      Json?
+  answer       Json
+  explanation  Json?
+  assets       Json     @default("[]")
+  estSeconds   Int      @default(12) @map("est_seconds") @db.SmallInt
+  canInGame    Boolean  @default(true) @map("can_in_game")
+  status       String   @default("draft") @db.VarChar(15)
+  version      Int      @default(0)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz
+
+  unit Unit @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  kp   KnowledgePoint @relation(fields: [kpId], references: [id], onDelete: Restrict)
+  answers AnswerRecord[]
+  wrongQuestions WrongQuestion[]
+
+  @@index([unitId, status])
+  @@index([subjectCode, ageBand, status])
+  @@index([kpId])
+  @@map("content_units")
+}
+
+model ContentAsset {
+  id         String   @id @default(uuid()) @db.Uuid
+  kind       String   @db.VarChar(10) // audio|image|lottie
+  ossKey     String   @unique @map("oss_key")
+  checksum   String   @db.VarChar(64)
+  durationMs Int?     @map("duration_ms")
+  width      Int?     @db.SmallInt
+  height     Int?     @db.SmallInt
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("content_assets")
+}
+
+// ==================== 学习过程域 ====================
+
+model DailyTask {
+  id          String   @id @default(uuid()) @db.Uuid
+  childId     String   @map("child_id") @db.Uuid
+  taskDate    DateTime @map("task_date") @db.Date
+  unitCount   Int      @map("unit_count") @db.SmallInt
+  estMinutes  Int      @map("est_minutes") @db.SmallInt
+  status      String   @default("pending") @db.VarChar(15) // pending|partial|completed|skipped
+  genReason   Json     @default("{}") @map("gen_reason")
+  completedAt DateTime? @map("completed_at") @db.Timestamptz
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+  items DailyTaskItem[]
+
+  @@unique([childId, taskDate])
+  @@index([childId, taskDate])
+  @@map("daily_tasks")
+}
+
+model DailyTaskItem {
+  id           String   @id @default(uuid()) @db.Uuid
+  dailyTaskId  String   @map("daily_task_id") @db.Uuid
+  subjectCode  String   @map("subject_code") @db.VarChar(20)
+  unitId       String   @map("unit_id") @db.Uuid
+  contentIds   String[] @map("content_ids") @db.Uuid
+  kind         String   @db.VarChar(10) // new|review
+  coinReward   Int      @map("coin_reward") @db.SmallInt
+  seq          Int      @db.SmallInt
+  status       String   @default("pending") @db.VarChar(15) // pending|doing|done|replaced|skipped
+  replacedFrom String?  @map("replaced_from") @db.Uuid
+  doneAt       DateTime? @map("done_at") @db.Timestamptz
+
+  dailyTask DailyTask @relation(fields: [dailyTaskId], references: [id], onDelete: Cascade)
+  unit      Unit      @relation(fields: [unitId], references: [id], onDelete: Restrict)
+
+  @@unique([dailyTaskId, seq])
+  @@index([dailyTaskId, seq])
+  @@map("daily_task_items")
+}
+
+model AnswerRecord {
+  id             BigInt   @id @default(autoincrement())
+  childId        String   @map("child_id") @db.Uuid
+  contentUnitId  String   @map("content_unit_id") @db.Uuid
+  scene          String   @db.VarChar(15) // task|game_clear|game_review|game_endless|manual
+  refId          String   @map("ref_id") @db.VarChar(64) // 业务引用 ID（任意字符串，如家长 requestId），非强制 UUID
+  attempt        Int      @default(1) @db.SmallInt
+  isCorrect      Boolean  @map("is_correct")
+  costMs         Int      @map("cost_ms")
+  answeredAt     DateTime @default(now()) @map("answered_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+  contentUnit ContentUnit @relation(fields: [contentUnitId], references: [id], onDelete: Restrict)
+
+  @@unique([childId, contentUnitId, scene, refId, attempt])
+  @@index([childId, answeredAt])
+  @@index([scene, refId])
+  @@map("answer_records")
+}
+
+model ChildKnowledgeState {
+  id           String   @id @default(uuid()) @db.Uuid
+  childId      String   @map("child_id") @db.Uuid
+  kpId         String   @map("kp_id") @db.Uuid
+  mastery      Decimal  @default(0) @db.Decimal(4, 3)
+  state        String   @default("unknown") @db.VarChar(15) // unknown|learning|mastered|review_due
+  correctTotal Int      @default(0) @map("correct_total") @db.SmallInt
+  wrongTotal   Int      @default(0) @map("wrong_total") @db.SmallInt
+  nextReviewAt DateTime? @map("next_review_at") @db.Date
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+  kp    KnowledgePoint @relation(fields: [kpId], references: [id], onDelete: Restrict)
+
+  @@unique([childId, kpId])
+  @@index([childId, state])
+  @@map("child_knowledge_states")
+}
+
+model WrongQuestion {
+  id             String    @id @default(uuid()) @db.Uuid
+  childId        String    @map("child_id") @db.Uuid
+  contentUnitId  String    @map("content_unit_id") @db.Uuid
+  errorCount     Int       @default(1) @map("error_count") @db.SmallInt
+  status         String    @default("open") @db.VarChar(15) // open|resolved|expired
+  nextDueAt      DateTime  @map("next_due_at") @db.Date
+  firstWrongAt   DateTime  @default(now()) @map("first_wrong_at") @db.Timestamptz
+  resolvedAt     DateTime? @map("resolved_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+  contentUnit ContentUnit @relation(fields: [contentUnitId], references: [id], onDelete: Restrict)
+
+  @@unique([childId, contentUnitId])
+  @@index([childId, status, nextDueAt])
+  @@map("wrong_questions")
+}
+
+// ==================== 游戏域 ====================
+
+model GameLevel {
+  id          String   @id @default(uuid()) @db.Uuid
+  subjectCode String   @map("subject_code") @db.VarChar(20)
+  unitId      String?  @map("unit_id") @db.Uuid
+  scene       String   @db.VarChar(10) // lawn|yard|pond
+  ageBand     String   @map("age_band") @db.VarChar(5)
+  seq         Int      @db.SmallInt
+  mode        String   @default("clear") @db.VarChar(10) // clear|review|endless
+  waves       Json
+  coinCost    Int      @default(0) @map("coin_cost") @db.SmallInt
+  status      String   @default("draft") @db.VarChar(15)
+  version     Int      @default(0)
+
+  @@unique([scene, ageBand, mode, seq])
+  @@map("game_levels")
+}
+
+model GameSession {
+  id             String    @id @default(uuid()) @db.Uuid
+  childId        String    @map("child_id") @db.Uuid
+  levelId        String    @map("level_id") @db.Uuid
+  mode           String    @db.VarChar(10)
+  coinSpent      Int       @default(0) @map("coin_spent") @db.SmallInt
+  questionCount  Int       @default(0) @map("question_count") @db.SmallInt
+  correctCount   Int       @default(0) @map("correct_count") @db.SmallInt
+  stars          Int       @default(0) @db.SmallInt
+  coinEarned     Int       @default(0) @map("coin_earned") @db.SmallInt
+  status         String    @default("reserved") @db.VarChar(15)
+  startedAt      DateTime  @default(now()) @map("started_at") @db.Timestamptz
+  finishedAt     DateTime? @map("finished_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@index([childId, startedAt])
+  @@map("game_sessions")
+}
+
+// ==================== 激励域 ====================
+
+model PointRule {
+  id         String   @id @default(uuid()) @db.Uuid
+  childId    String?  @map("child_id") @db.Uuid // null = 全局默认
+  preset     String   @default("std") @db.VarChar(10)
+  event      String   @db.VarChar(30)
+  value      Int      @db.SmallInt
+  multiplier Decimal  @default(1.0) @db.Decimal(3, 2)
+  dailyCap   Int?     @map("daily_cap") @db.SmallInt
+  enabled    Boolean  @default(true)
+  version    Int      @default(0)
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  child ChildProfile? @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@unique([childId, event])
+  @@map("point_rules")
+}
+
+model PointLedger {
+  id           BigInt   @id @default(autoincrement())
+  childId      String   @map("child_id") @db.Uuid
+  eventId      String   @unique @map("event_id") // 幂等键
+  event        String   @db.VarChar(30)
+  delta        Int      // 正入账、负出账，非 0
+  balanceAfter Int      @map("balance_after") // >= 0
+  refType      String?  @map("ref_type") @db.VarChar(30)
+  refId        String?  @map("ref_id") @db.VarChar(64) // 业务引用 ID（任意字符串），非强制 UUID
+  note         String?  @db.VarChar(120)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@index([childId, createdAt])
+  @@map("point_ledgers")
+}
+
+model Badge {
+  id       String @id @default(uuid()) @db.Uuid
+  code     String @unique @db.VarChar(40)
+  name     String @db.VarChar(30)
+  rule     Json
+  iconCode String @map("icon_code") @db.VarChar(30)
+
+  rewardRecords RewardRecord[]
+
+  @@map("badges")
+}
+
+model RewardRecord {
+  id         String   @id @default(uuid()) @db.Uuid
+  childId    String   @map("child_id") @db.Uuid
+  badgeCode  String   @map("badge_code") @db.VarChar(40)
+  source     String   @db.VarChar(30)
+  grantedAt  DateTime @default(now()) @map("granted_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+  badge Badge @relation(fields: [badgeCode], references: [code], onDelete: Restrict)
+
+  @@unique([childId, badgeCode])
+  @@map("reward_records")
+}
+
+// ==================== 商城域 ====================
+
+model MallItem {
+  id            String    @id @default(uuid()) @db.Uuid
+  type          String    @db.VarChar(15) // skin|theme|privilege|real_coupon
+  name          String    @db.VarChar(30)
+  description   String    @db.VarChar(80)
+  coverAssetId  String?   @map("cover_asset_id") @db.Uuid
+  price         Int       // 10..2000
+  ageBands      String[]  @default(["l1", "l2", "l3"]) @map("age_bands") @db.Text
+  stock         Int       @default(-1) // -1 无限
+  perChildLimit Int       @default(1) @map("per_child_limit") @db.SmallInt
+  needApprove   Boolean   @default(false) @map("need_approve")
+  weekSlot      Int?      @map("week_slot") @db.SmallInt
+  status        String    @default("draft") @db.VarChar(15)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz
+  version       Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  exchangeOrders ExchangeOrder[]
+
+  @@index([status, weekSlot, type])
+  @@map("mall_items")
+}
+
+model ExchangeOrder {
+  id               String    @id @default(uuid()) @db.Uuid
+  childId          String    @map("child_id") @db.Uuid
+  itemId           String    @map("item_id") @db.Uuid
+  itemName         String    @map("item_name") @db.VarChar(30)
+  itemType         String    @map("item_type") @db.VarChar(15)
+  price            Int
+  orderType        String    @map("order_type") @db.VarChar(15) // virtual|real_coupon
+  status           String    @default("pending") @db.VarChar(15)
+  parentActionAt   DateTime? @map("parent_action_at") @db.Timestamptz
+  fulfilledAt      DateTime? @map("fulfilled_at") @db.Timestamptz
+  childConfirmedAt DateTime? @map("child_confirmed_at") @db.Timestamptz
+  debitLedgerId    BigInt?   @map("debit_ledger_id")
+  refundLedgerId   BigInt?   @map("refund_ledger_id")
+  rejectReason     String?   @map("reject_reason") @db.VarChar(80)
+  requestId        String    @unique @map("request_id")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+  item  MallItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+
+  @@index([childId, status, createdAt])
+  @@index([status, createdAt])
+  @@map("exchange_orders")
+}
+
+// ==================== 系统域 ====================
+
+model AuditLog {
+  id         BigInt   @id @default(autoincrement())
+  actorId    String   @map("actor_id") @db.Uuid
+  actorRole  String   @map("actor_role") @db.VarChar(20)
+  action     String   @db.VarChar(60)
+  targetType String?  @map("target_type") @db.VarChar(40)
+  targetId   String?  @map("target_id") @db.VarChar(64)
+  beforeData Json?    @map("before_data")
+  afterData  Json?    @map("after_data")
+  ip         String?  @db.Inet
+  userAgent  String?  @map("user_agent") @db.VarChar(140)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([actorId, createdAt])
+  @@map("audit_logs")
+}
+
+model FeatureFlag {
+  id        String   @id @default(uuid()) @db.Uuid
+  code      String   @unique @db.VarChar(50)
+  enabled   Boolean  @default(false)
+  rollout   Int      @default(0) @db.SmallInt
+  rules     Json     @default("{}")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("feature_flags")
+}
+
+model WeeklyReport {
+  id           String   @id @default(uuid()) @db.Uuid
+  childId      String   @map("child_id") @db.Uuid
+  weekStart    DateTime @map("week_start") @db.Date
+  payload      Json
+  parentNote   String?  @map("parent_note") @db.VarChar(100)
+  generatedAt  DateTime @default(now()) @map("generated_at") @db.Timestamptz
+
+  child ChildProfile @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@unique([childId, weekStart])
+  @@map("weekly_reports")
+}

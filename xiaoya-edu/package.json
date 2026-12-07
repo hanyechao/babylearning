@@ -1,0 +1,30 @@
+{
+  "name": "xiaoya-edu",
+  "version": "1.0.0",
+  "private": true,
+  "description": "小芽启蒙 —— 3-8 岁家庭启蒙学习 Web 工作台",
+  "packageManager": "pnpm@10.5.2",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pnpm --filter \"./apps/*\" --parallel dev",
+    "dev:api": "pnpm --filter @xiaoya/api dev",
+    "dev:web": "pnpm --filter @xiaoya/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "e2e": "pnpm --filter @xiaoya/web exec playwright test",
+    "prisma:generate": "pnpm --filter @xiaoya/api exec prisma generate",
+    "prisma:migrate": "pnpm --filter @xiaoya/api exec prisma migrate dev",
+    "prisma:deploy": "pnpm --filter @xiaoya/api exec prisma migrate deploy",
+    "seed": "pnpm --filter @xiaoya/api exec tsx prisma/seed.ts",
+    "smoke": "pnpm --filter @xiaoya/api exec tsx test/smoke.ts",
+    "format": "prettier --write \"**/*.{ts,js,json,md}\""
+  },
+  "devDependencies": {
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.3"
+  }
+}
